@@ -1,0 +1,17 @@
+zig-out/
+zig-cache/
+.zig-cache/
+*.o
+*.obj
+*.exe
+*.pdb
+
+# Local test fixtures
+fixtures/local/
+*.png.local
+
+# Editor
+.vscode/
+.idea/
+*.swp
+.DS_Store

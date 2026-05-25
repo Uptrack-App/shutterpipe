@@ -1,0 +1,29 @@
+.{
+    .name = .shutterpipe,
+    .fingerprint = 0xa18bbd0613e91eb0,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.16.0",
+
+    // Dependencies (URLs + hashes filled in via `zig fetch --save <url>`):
+    //
+    // zignal — visual regression / image diff (MIT, pin to 0.10.x)
+    //   zig fetch --save "https://github.com/bfactory-ai/zignal/archive/refs/tags/0.10.0.tar.gz"
+    //
+    // R2 HTTPS PUT path uses libcurl via @cImport (see openspec design.md
+    // "Decision: TLS via libcurl, not std.crypto.tls"). No Zig-package
+    // dependency for the S3 client — we link the system libcurl from the Nix
+    // module. This sidesteps open std.crypto.tls interop bugs:
+    //   https://github.com/ziglang/zig/issues/14573
+    //   https://github.com/ziglang/zig/issues/25606
+    //   https://github.com/ziglang/zig/issues/25652
+    //
+    .dependencies = .{},
+
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "README.md",
+        "LICENSE",
+    },
+}
