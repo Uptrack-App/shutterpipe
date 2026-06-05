@@ -47,7 +47,7 @@ pub fn main(init: std.process.Init) !void {
     if (std.mem.eql(u8, sub, "diff")) {
         try diff.run(io, alloc);
     } else if (std.mem.eql(u8, sub, "upload")) {
-        try upload.run(io, alloc);
+        try upload.run(io, alloc, init.environ_map);
     } else if (std.mem.eql(u8, sub, "version")) {
         try stdio.printOut(io, alloc, "shutterpipe {s}\n", .{version});
     } else if (std.mem.eql(u8, sub, "help") or std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h")) {
@@ -69,5 +69,8 @@ test {
     _ = @import("upload.zig");
     _ = @import("image.zig");
     _ = @import("pixels.zig");
+    _ = @import("sigv4.zig");
+    _ = @import("tar.zig");
+    _ = @import("datetime.zig");
     _ = @import("r2_curl.zig");
 }
