@@ -1,15 +1,16 @@
 //! shutterpipe — Uptrack probe-node sidecar.
 //!
-//! Handles two jobs that the BEAM scheduler delegates per browser check:
+//! Handles two jobs that probe-rs delegates per browser check:
 //!   1. `diff`   — perceptual diff of two screenshots, return SSIM + region map
 //!   2. `upload` — batch-compress + ship per-check artifacts to Cloudflare R2
 //!
-//! Both subcommands consume JSON on stdin and emit JSON on stdout so the
-//! Elixir worker can drive them through `Port.open/2`.
+//! Both subcommands consume JSON on stdin and emit JSON on stdout so probe-rs
+//! can drive them through `tokio::process::Command`.
 
 const std = @import("std");
 const diff = @import("diff.zig");
 const upload = @import("upload.zig");
+const stdio = @import("stdio.zig");
 
 const version = "0.1.0";
 
@@ -30,41 +31,38 @@ const usage =
     \\
 ;
 
-pub fn main() !void {
-    var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
-    defer arena.deinit();
-    const alloc = arena.allocator();
+pub fn main(init: std.process.Init) !void {
+    const io = init.io;
+    const alloc = init.arena.allocator();
 
-    const argv = try std.process.argsAlloc(alloc);
-    defer std.process.argsFree(alloc, argv);
-
-    if (argv.len < 2) {
-        try printUsage();
+    // Zig 0.16: args come through `init.minimal.args`; the iterator yields
+    // argv[0] first, so skip it before reading the subcommand.
+    var args_it = std.process.Args.Iterator.init(init.minimal.args);
+    _ = args_it.next();
+    const sub = args_it.next() orelse {
+        try printUsage(io, alloc);
         std.process.exit(2);
-    }
-
-    const sub = argv[1];
+    };
 
     if (std.mem.eql(u8, sub, "diff")) {
-        try diff.run(alloc, argv[2..]);
+        try diff.run(io, alloc);
     } else if (std.mem.eql(u8, sub, "upload")) {
-        try upload.run(alloc, argv[2..]);
+        try upload.run(io, alloc);
     } else if (std.mem.eql(u8, sub, "version")) {
-        try std.io.getStdOut().writer().print("shutterpipe {s}\n", .{version});
+        try stdio.printOut(io, alloc, "shutterpipe {s}\n", .{version});
     } else if (std.mem.eql(u8, sub, "help") or std.mem.eql(u8, sub, "--help") or std.mem.eql(u8, sub, "-h")) {
-        try printUsage();
+        try printUsage(io, alloc);
     } else {
-        std.debug.print("unknown subcommand: {s}\n", .{sub});
-        try printUsage();
+        try stdio.printOut(io, alloc, "unknown subcommand: {s}\n", .{sub});
+        try printUsage(io, alloc);
         std.process.exit(2);
     }
 }
 
-fn printUsage() !void {
-    try std.io.getStdOut().writer().print(usage, .{version});
+fn printUsage(io: std.Io, alloc: std.mem.Allocator) !void {
+    try stdio.printOut(io, alloc, usage, .{version});
 }
 
-test "argv dispatch returns non-zero on no subcommand" {
-    // Smoke test placeholder — real tests in diff.zig / upload.zig.
-    try std.testing.expect(true);
+test {
+    std.testing.refAllDecls(@This());
 }

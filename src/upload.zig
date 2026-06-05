@@ -34,12 +34,10 @@
 
 const std = @import("std");
 const r2_curl = @import("r2_curl.zig");
+const stdio = @import("stdio.zig");
 
-pub fn run(alloc: std.mem.Allocator, args: [][:0]u8) !void {
-    _ = args;
-
-    const stdin = std.io.getStdIn().reader();
-    const body = try stdin.readAllAlloc(alloc, 1 << 24); // 16 MiB cap — manifests are small but artifact data is referenced by path
+pub fn run(io: std.Io, alloc: std.mem.Allocator) !void {
+    const body = try stdio.readAll(io, alloc, 1 << 24); // 16 MiB cap — manifests are small but artifact data is referenced by path
     defer alloc.free(body);
 
     // TODO(upload): parse request via std.json
@@ -55,8 +53,7 @@ pub fn run(alloc: std.mem.Allocator, args: [][:0]u8) !void {
     // TODO(upload): cleanup local tmpfs
     // TODO(upload): write JSON response to stdout
 
-    const stdout = std.io.getStdOut().writer();
-    try stdout.print(
+    try stdio.printOut(io, alloc,
         \\{{"error":"not_implemented","subcommand":"upload","received_bytes":{d}}}
         \\
     , .{body.len});

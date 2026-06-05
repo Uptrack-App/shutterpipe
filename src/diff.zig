@@ -20,13 +20,11 @@
 //!   }
 
 const std = @import("std");
+const stdio = @import("stdio.zig");
 
-pub fn run(alloc: std.mem.Allocator, args: [][:0]u8) !void {
-    _ = args;
-
+pub fn run(io: std.Io, alloc: std.mem.Allocator) !void {
     // 1. Read JSON request from stdin.
-    const stdin = std.io.getStdIn().reader();
-    const body = try stdin.readAllAlloc(alloc, 1 << 20); // 1 MiB cap
+    const body = try stdio.readAll(io, alloc, 1 << 20); // 1 MiB cap
     defer alloc.free(body);
 
     // TODO(diff): parse request via std.json
@@ -37,8 +35,7 @@ pub fn run(alloc: std.mem.Allocator, args: [][:0]u8) !void {
     // TODO(diff): when SSIM below threshold, render diff overlay PNG
     // TODO(diff): write JSON response to stdout
 
-    const stdout = std.io.getStdOut().writer();
-    try stdout.print(
+    try stdio.printOut(io, alloc,
         \\{{"error":"not_implemented","subcommand":"diff","received_bytes":{d}}}
         \\
     , .{body.len});
