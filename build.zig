@@ -19,14 +19,7 @@ pub fn build(b: *std.Build) void {
         //     going through std.crypto.tls / std.http.Client.
         .link_libc = true,
     });
-    exe_mod.linkSystemLibrary("curl", .{});
-
-    // External Zig dependencies declared in build.zig.zon:
-    //   - zignal: visual regression / image diff (MIT)
-    //
-    // Wire it up here once the .zon file is fetched:
-    //   const zignal = b.dependency("zignal", .{ .target = target, .optimize = optimize });
-    //   exe_mod.addImport("zignal", zignal.module("zignal"));
+    addCDeps(b, exe_mod);
 
     const exe = b.addExecutable(.{
         .name = "shutterpipe",
@@ -50,10 +43,25 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
         .link_libc = true,
     });
-    test_mod.linkSystemLibrary("curl", .{});
+    addCDeps(b, test_mod);
 
     const tests = b.addTest(.{ .root_module = test_mod });
     const run_tests = b.addRunArtifact(tests);
     const test_step = b.step("test", "Run unit tests");
     test_step.dependOn(&run_tests.step);
+}
+
+/// System + vendored C dependencies, shared by the exe and test modules:
+///   - libcurl: HTTPS PUT to Cloudflare R2 (src/r2_curl.zig). Per the openspec
+///     decision, the R2 client links libcurl instead of std.crypto.tls.
+///   - stb_image / stb_image_write (vendored single-headers, public domain):
+///     PNG decode/encode for the `diff` subcommand. @cImported in src/diff.zig;
+///     the implementation is compiled from vendor/stb/stb_impl.c.
+fn addCDeps(b: *std.Build, mod: *std.Build.Module) void {
+    mod.linkSystemLibrary("curl", .{});
+    mod.addIncludePath(b.path("vendor/stb"));
+    mod.addCSourceFile(.{
+        .file = b.path("vendor/stb/stb_impl.c"),
+        .flags = &.{ "-std=c11", "-O2" },
+    });
 }

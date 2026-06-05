@@ -4,44 +4,232 @@
 //!   {
 //!     "baseline_path": "/tmp/run-123/step_03/screenshot.png",
 //!     "new_path":      "/tmp/run-456/step_03/screenshot.png",
-//!     "ignore_regions": [                       // optional
-//!       { "x": 0, "y": 0, "w": 300, "h": 40 }   // e.g. timestamp banner
-//!     ],
-//!     "threshold_ssim": 0.97                    // optional, default 0.97
+//!     "ignore_regions": [ { "x": 0, "y": 0, "w": 300, "h": 40 } ],  // optional
+//!     "threshold_ssim": 0.97                                        // optional
 //!   }
 //!
-//! Response (JSON on stdout):
+//! Response (JSON on stdout, exit 0):
 //!   {
-//!     "ssim":           0.9923,
-//!     "perceptual_hash":"e3a1b...",
-//!     "diff_count":     12,            // changed regions
-//!     "passed":         true,
-//!     "diff_image_path":"/tmp/run-456/step_03/diff.png"  // null if passed
+//!     "ssim":            0.9923,
+//!     "perceptual_hash": "e3a1b0c4...",     // 16 hex chars (aHash of new)
+//!     "diff_count":      12,                // changed grid cells, 0..64
+//!     "passed":          true,
+//!     "diff_image_path": "...diff.png"      // null when passed / dims differ
 //!   }
+//!
+//! The diff math is in src/pixels.zig; PNG codec in src/image.zig. `diffImages`
+//! below is the pure core (no I/O) and is unit-tested with synthetic images;
+//! `run` adds JSON + file I/O and is covered by the shell e2e in the build.
 
 const std = @import("std");
+const Allocator = std.mem.Allocator;
 const stdio = @import("stdio.zig");
+const image = @import("image.zig");
+const pixels = @import("pixels.zig");
+const Image = image.Image;
 
-pub fn run(io: std.Io, alloc: std.mem.Allocator) !void {
-    // 1. Read JSON request from stdin.
-    const body = try stdio.readAll(io, alloc, 1 << 20); // 1 MiB cap
-    defer alloc.free(body);
+const max_png_bytes: usize = 16 << 20; // 16 MiB screenshot cap
+const region_threshold: f64 = 10.0; // mean luma diff per grid cell → "changed"
+const overlay_threshold: f64 = 25.0; // per-pixel luma diff → painted red
 
-    // TODO(diff): parse request via std.json
-    // TODO(diff): load both PNG images via zignal
-    // TODO(diff): mask ignore_regions
-    // TODO(diff): compute SSIM via zignal
-    // TODO(diff): compute perceptual hash via zignal
-    // TODO(diff): when SSIM below threshold, render diff overlay PNG
-    // TODO(diff): write JSON response to stdout
+const Region = struct { x: usize = 0, y: usize = 0, w: usize = 0, h: usize = 0 };
 
-    try stdio.printOut(io, alloc,
-        \\{{"error":"not_implemented","subcommand":"diff","received_bytes":{d}}}
-        \\
-    , .{body.len});
-    std.process.exit(1);
+const Request = struct {
+    baseline_path: []const u8,
+    new_path: []const u8,
+    ignore_regions: []const Region = &.{},
+    threshold_ssim: f64 = 0.97,
+};
+
+pub const Outcome = struct {
+    ssim: f64,
+    perceptual_hash: u64,
+    diff_count: usize,
+    passed: bool,
+    /// Present iff the check failed and dimensions match; caller frees.
+    overlay: ?Image,
+};
+
+/// Pure diff over two decoded images. The caller masks ignore-regions (mutating
+/// both) before calling. No file or stdio I/O — unit-tested directly.
+pub fn diffImages(alloc: Allocator, base: Image, new: Image, threshold_ssim: f64) !Outcome {
+    const s = pixels.ssim(base, new);
+    const hash = pixels.aHash(new);
+    const regions = pixels.diffRegions(base, new, region_threshold);
+    const passed = s >= threshold_ssim;
+
+    var overlay: ?Image = null;
+    if (!passed and base.w == new.w and base.h == new.h) {
+        overlay = try pixels.renderOverlay(alloc, base, new, overlay_threshold);
+    }
+    return .{
+        .ssim = s,
+        .perceptual_hash = hash,
+        .diff_count = regions,
+        .passed = passed,
+        .overlay = overlay,
+    };
 }
 
-test "diff placeholder" {
-    try std.testing.expect(true);
+pub fn run(io: std.Io, alloc: Allocator) !void {
+    const body = try stdio.readAll(io, alloc, 1 << 20);
+    defer alloc.free(body);
+
+    const parsed = std.json.parseFromSlice(Request, alloc, body, .{
+        .ignore_unknown_fields = true,
+    }) catch {
+        try emitError(io, alloc, "invalid_request");
+        std.process.exit(2);
+    };
+    defer parsed.deinit();
+    const req = parsed.value;
+
+    const dir = std.Io.Dir.cwd();
+    const base_png = dir.readFileAlloc(io, req.baseline_path, alloc, .limited(max_png_bytes)) catch {
+        try emitError(io, alloc, "baseline_unreadable");
+        std.process.exit(1);
+    };
+    defer alloc.free(base_png);
+    const new_png = dir.readFileAlloc(io, req.new_path, alloc, .limited(max_png_bytes)) catch {
+        try emitError(io, alloc, "new_unreadable");
+        std.process.exit(1);
+    };
+    defer alloc.free(new_png);
+
+    var base = image.decode(alloc, base_png) catch {
+        try emitError(io, alloc, "baseline_decode_failed");
+        std.process.exit(1);
+    };
+    defer base.deinit(alloc);
+    var new = image.decode(alloc, new_png) catch {
+        try emitError(io, alloc, "new_decode_failed");
+        std.process.exit(1);
+    };
+    defer new.deinit(alloc);
+
+    // Neutralise ignore-regions in BOTH images before comparing.
+    for (req.ignore_regions) |r| {
+        pixels.maskRegion(base, r.x, r.y, r.w, r.h);
+        pixels.maskRegion(new, r.x, r.y, r.w, r.h);
+    }
+
+    var outcome = try diffImages(alloc, base, new, req.threshold_ssim);
+    defer if (outcome.overlay) |*ov| ov.deinit(alloc);
+
+    var diff_path: ?[]const u8 = null;
+    if (outcome.overlay) |ov| {
+        const png = try image.encodePng(alloc, ov);
+        defer alloc.free(png);
+        const path = try diffPathFor(alloc, req.new_path);
+        if (dir.writeFile(io, .{ .sub_path = path, .data = png })) |_| {
+            diff_path = path;
+        } else |_| {
+            // Non-fatal: still report the numeric result, just no overlay file.
+        }
+    }
+
+    const hash_hex = try std.fmt.allocPrint(alloc, "{x:0>16}", .{outcome.perceptual_hash});
+    if (diff_path) |dp| {
+        try stdio.printOut(io, alloc,
+            \\{{"ssim":{d:.6},"perceptual_hash":"{s}","diff_count":{d},"passed":{},"diff_image_path":"{s}"}}
+            \\
+        , .{ outcome.ssim, hash_hex, outcome.diff_count, outcome.passed, dp });
+    } else {
+        try stdio.printOut(io, alloc,
+            \\{{"ssim":{d:.6},"perceptual_hash":"{s}","diff_count":{d},"passed":{},"diff_image_path":null}}
+            \\
+        , .{ outcome.ssim, hash_hex, outcome.diff_count, outcome.passed });
+    }
+}
+
+fn emitError(io: std.Io, alloc: Allocator, code: []const u8) !void {
+    try stdio.printOut(io, alloc,
+        \\{{"error":"{s}","subcommand":"diff"}}
+        \\
+    , .{code});
+}
+
+/// `foo/bar.png` → `foo/bar.diff.png`; anything else gets `.diff.png` appended.
+fn diffPathFor(alloc: Allocator, new_path: []const u8) ![]u8 {
+    const stem = if (std.mem.endsWith(u8, new_path, ".png"))
+        new_path[0 .. new_path.len - ".png".len]
+    else
+        new_path;
+    return std.fmt.allocPrint(alloc, "{s}.diff.png", .{stem});
+}
+
+// ---------------------------------------------------------------------------
+// tests — the pure core; the file/JSON path is exercised by the shell e2e.
+// ---------------------------------------------------------------------------
+
+fn testSolid(alloc: Allocator, w: usize, h: usize, r: u8, g: u8, b: u8) !Image {
+    const px = try alloc.alloc(u8, w * h * 4);
+    var p: usize = 0;
+    while (p < w * h) : (p += 1) {
+        px[p * 4] = r;
+        px[p * 4 + 1] = g;
+        px[p * 4 + 2] = b;
+        px[p * 4 + 3] = 255;
+    }
+    return .{ .w = w, .h = h, .pixels = px };
+}
+
+test "diffImages: identical → passed, ssim 1.0, no overlay" {
+    const alloc = std.testing.allocator;
+    var a = try testSolid(alloc, 32, 32, 100, 110, 120);
+    defer a.deinit(alloc);
+    var b = try testSolid(alloc, 32, 32, 100, 110, 120);
+    defer b.deinit(alloc);
+
+    var o = try diffImages(alloc, a, b, 0.97);
+    defer if (o.overlay) |*ov| ov.deinit(alloc);
+    try std.testing.expect(o.passed);
+    try std.testing.expect(o.overlay == null);
+    try std.testing.expectApproxEqAbs(@as(f64, 1.0), o.ssim, 1e-9);
+    try std.testing.expectEqual(@as(usize, 0), o.diff_count);
+}
+
+test "diffImages: black vs white → failed, overlay present, many changed cells" {
+    const alloc = std.testing.allocator;
+    var a = try testSolid(alloc, 64, 64, 0, 0, 0);
+    defer a.deinit(alloc);
+    var b = try testSolid(alloc, 64, 64, 255, 255, 255);
+    defer b.deinit(alloc);
+
+    var o = try diffImages(alloc, a, b, 0.97);
+    defer if (o.overlay) |*ov| ov.deinit(alloc);
+    try std.testing.expect(!o.passed);
+    try std.testing.expect(o.overlay != null);
+    try std.testing.expectEqual(@as(usize, 64), o.diff_count);
+    try std.testing.expect(o.ssim < 0.05);
+}
+
+test "diffImages: threshold gates a small change" {
+    const alloc = std.testing.allocator;
+    var a = try testSolid(alloc, 64, 64, 128, 128, 128);
+    defer a.deinit(alloc);
+    var b = try testSolid(alloc, 64, 64, 128, 128, 128);
+    defer b.deinit(alloc);
+    // One 8x8 corner changes — high SSIM, but a strict threshold should fail it.
+    pixels.maskRegion(b, 0, 0, 8, 8);
+
+    var lenient = try diffImages(alloc, a, b, 0.5);
+    defer if (lenient.overlay) |*ov| ov.deinit(alloc);
+    try std.testing.expect(lenient.passed);
+    try std.testing.expect(lenient.overlay == null);
+
+    var strict = try diffImages(alloc, a, b, 0.999);
+    defer if (strict.overlay) |*ov| ov.deinit(alloc);
+    try std.testing.expect(!strict.passed);
+    try std.testing.expect(strict.overlay != null);
+}
+
+test "diffPathFor derives a sibling .diff.png" {
+    const alloc = std.testing.allocator;
+    const a = try diffPathFor(alloc, "/tmp/run/screenshot.png");
+    defer alloc.free(a);
+    try std.testing.expectEqualStrings("/tmp/run/screenshot.diff.png", a);
+    const b = try diffPathFor(alloc, "/tmp/run/shot");
+    defer alloc.free(b);
+    try std.testing.expectEqualStrings("/tmp/run/shot.diff.png", b);
 }

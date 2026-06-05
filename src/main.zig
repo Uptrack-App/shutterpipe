@@ -64,5 +64,10 @@ fn printUsage(io: std.Io, alloc: std.mem.Allocator) !void {
 }
 
 test {
-    std.testing.refAllDecls(@This());
+    _ = @import("stdio.zig");
+    _ = @import("diff.zig");
+    _ = @import("upload.zig");
+    _ = @import("image.zig");
+    _ = @import("pixels.zig");
+    _ = @import("r2_curl.zig");
 }
