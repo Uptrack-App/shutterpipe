@@ -72,5 +72,6 @@ test {
     _ = @import("sigv4.zig");
     _ = @import("tar.zig");
     _ = @import("datetime.zig");
+    _ = @import("compress.zig");
     _ = @import("r2_curl.zig");
 }

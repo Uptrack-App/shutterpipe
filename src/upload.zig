@@ -26,6 +26,7 @@ const std = @import("std");
 const Allocator = std.mem.Allocator;
 const stdio = @import("stdio.zig");
 const tar = @import("tar.zig");
+const compress = @import("compress.zig");
 const sigv4 = @import("sigv4.zig");
 const datetime = @import("datetime.zig");
 const r2_curl = @import("r2_curl.zig");
@@ -84,15 +85,16 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
     const summary = try buildSummary(alloc, req, entries.items.len, total_bytes);
     try entries.append(alloc, .{ .name = "summary.json", .data = summary });
 
-    const archive = try tar.build(alloc, entries.items);
+    const tarball = try tar.build(alloc, entries.items);
+    const archive = try compress.gzip(alloc, tarball); // artifacts.tar.gz
 
-    // Debug/dry-run aid: dump the assembled tarball locally for inspection
-    // (e.g. `tar tf`) without needing R2 credentials.
+    // Debug/dry-run aid: dump the assembled .tar.gz locally for inspection
+    // (e.g. `gunzip | tar tf`) without needing R2 credentials.
     if (env.get("SHUTTERPIPE_TAR_OUT")) |out_path| {
         dir.writeFile(io, .{ .sub_path = out_path, .data = archive }) catch {};
     }
 
-    const tarball_key = try std.fmt.allocPrint(alloc, "{s}artifacts.tar", .{req.r2_prefix});
+    const tarball_key = try std.fmt.allocPrint(alloc, "{s}artifacts.tar.gz", .{req.r2_prefix});
     const summary_key = try std.fmt.allocPrint(alloc, "{s}summary.json", .{req.r2_prefix});
 
     const creds = readCreds(env);
