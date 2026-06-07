@@ -51,16 +51,26 @@ reader/writer; see `ZIG016-DRIFT.md`).
 
 ### `diff`
 
-Request (stdin):
+Request (stdin) — the baseline comes from a local file **or** an R2 key:
 ```json
 {
-  "baseline_path": "/tmp/run-123/step_03/screenshot.png",
-  "new_path":      "/tmp/run-456/step_03/screenshot.png",
-  "ignore_regions": [{ "x": 0, "y": 0, "w": 300, "h": 40 }],
-  "threshold_ssim": 0.97
+  "new_path":        "/tmp/run-456/step_03/screenshot.png",
+  "baseline_path":   "/tmp/run-123/step_03/screenshot.png",
+  "baseline_r2_key": "prod/mon_abc/baseline/screenshot.png",
+  "r2_bucket":       "uptrack-browser-artifacts-prod",
+  "ignore_regions":  [{ "x": 0, "y": 0, "w": 300, "h": 40 }],
+  "threshold_ssim":  0.97
 }
 ```
-Response (stdout, exit 0; exit 1 on a read/decode error, 2 on a bad request):
+`baseline_path` (local) takes precedence; otherwise the baseline is fetched from
+R2 at `baseline_r2_key` (creds from env, see `upload` below). **Auto-seed:** if
+the R2 baseline is absent (404), the `new` screenshot is PUT as the baseline and
+the run passes (`"baseline_seeded": true`) — the first successful run establishes
+the baseline. A later run scoring below `threshold_ssim` fails the check, driving
+the visual-regression alert. Promoting an intentional change = overwrite the key
+(an API/FE action).
+
+Response (stdout, exit 0; exit 1 on a read/decode/fetch error, 2 on a bad request):
 ```json
 {
   "ssim":            0.9923,
@@ -70,7 +80,8 @@ Response (stdout, exit 0; exit 1 on a read/decode error, 2 on a bad request):
   "diff_image_path": "/tmp/run-456/step_03/screenshot.diff.png"
 }
 ```
-`diff_image_path` is `null` when the check passes or the dimensions differ.
+`diff_image_path` is `null` when the check passes or the dimensions differ. A
+seed run returns `{"passed": true, "baseline_seeded": true, "diff_image_path": null}`.
 
 ### `upload`
 
