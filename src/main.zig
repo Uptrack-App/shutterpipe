@@ -45,7 +45,7 @@ pub fn main(init: std.process.Init) !void {
     };
 
     if (std.mem.eql(u8, sub, "diff")) {
-        try diff.run(io, alloc);
+        try diff.run(io, alloc, init.environ_map);
     } else if (std.mem.eql(u8, sub, "upload")) {
         try upload.run(io, alloc, init.environ_map);
     } else if (std.mem.eql(u8, sub, "version")) {
@@ -74,4 +74,5 @@ test {
     _ = @import("datetime.zig");
     _ = @import("compress.zig");
     _ = @import("r2_curl.zig");
+    _ = @import("r2.zig");
 }
