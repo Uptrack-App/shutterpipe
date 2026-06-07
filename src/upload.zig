@@ -47,6 +47,10 @@ const Request = struct {
     r2_prefix: []const u8,
     expires_at: ?[]const u8 = null,
     steps: []const Step = &.{},
+    /// Final-state screenshot path. When set, it's ALSO stored as a standalone
+    /// R2 object at `{r2_prefix}screenshot.png` (in addition to being in the
+    /// tarball) so the run-list UI can show a thumbnail via one signed GET.
+    final_screenshot: ?[]const u8 = null,
 };
 
 // run() uses the process arena (freed at exit), so intermediate allocations
@@ -88,10 +92,12 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
 
     const tarball_key = try std.fmt.allocPrint(alloc, "{s}artifacts.tar.gz", .{req.r2_prefix});
     const summary_key = try std.fmt.allocPrint(alloc, "{s}summary.json", .{req.r2_prefix});
+    const screenshot_key = try std.fmt.allocPrint(alloc, "{s}screenshot.png", .{req.r2_prefix});
 
     const creds = r2.readCreds(env);
     var uploaded = false;
     var reason: ?[]const u8 = null;
+    var screenshot_ok = false;
     if (creds) |c| {
         const now_ts = std.Io.Clock.real.now(io);
         const epoch_secs: u64 = @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
@@ -104,6 +110,19 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
                 reason = "summary_put_failed";
             };
         }
+        // Best-effort standalone final screenshot (for run-list thumbnails). A
+        // failure here does NOT fail the upload — the tarball still has it.
+        if (reason == null) {
+            if (req.final_screenshot) |sp| {
+                if (sp.len > 0) {
+                    if (dir.readFileAlloc(io, sp, alloc, .limited(max_artifact_bytes))) |png| {
+                        if (r2.putObject(io, alloc, c, req.r2_bucket, screenshot_key, png, stamp)) |_| {
+                            screenshot_ok = true;
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
+        }
         uploaded = reason == null;
     } else {
         reason = "r2_not_configured";
@@ -111,17 +130,19 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
 
     const t1 = std.Io.Clock.awake.now(io);
     const duration_ms = t0.durationTo(t1).toMilliseconds();
+    // Empty string = no standalone screenshot stored (caller treats as absent).
+    const shot_key: []const u8 = if (screenshot_ok) screenshot_key else "";
 
     if (reason) |r| {
         try stdio.printOut(io, alloc,
-            \\{{"uploaded":{},"reason":"{s}","tarball_key":"{s}","summary_key":"{s}","bytes":{d},"duration_ms":{d}}}
+            \\{{"uploaded":{},"reason":"{s}","tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","bytes":{d},"duration_ms":{d}}}
             \\
-        , .{ uploaded, r, tarball_key, summary_key, archive.len, duration_ms });
+        , .{ uploaded, r, tarball_key, summary_key, shot_key, archive.len, duration_ms });
     } else {
         try stdio.printOut(io, alloc,
-            \\{{"uploaded":{},"tarball_key":"{s}","summary_key":"{s}","bytes":{d},"duration_ms":{d}}}
+            \\{{"uploaded":{},"tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","bytes":{d},"duration_ms":{d}}}
             \\
-        , .{ uploaded, tarball_key, summary_key, archive.len, duration_ms });
+        , .{ uploaded, tarball_key, summary_key, shot_key, archive.len, duration_ms });
     }
     if (!uploaded) std.process.exit(1);
 }
