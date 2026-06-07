@@ -83,6 +83,18 @@ pub const PutAuth = struct {
 /// Build the SigV4 headers for `PUT {path}` with a signed payload. Signs the
 /// canonical header set host;x-amz-content-sha256;x-amz-date (no query string).
 pub fn buildPutAuthorization(alloc: Allocator, p: PutParams) !PutAuth {
+    return buildAuthorization(alloc, "PUT", p);
+}
+
+/// Build the SigV4 headers for `GET {path}` (empty payload). Used to fetch a
+/// stored baseline screenshot from R2 for visual-regression diffing.
+pub fn buildGetAuthorization(alloc: Allocator, p: PutParams) !PutAuth {
+    // p.payload should be "" for a GET; the empty-string hash is signed.
+    return buildAuthorization(alloc, "GET", p);
+}
+
+/// Shared canonical-request + signing for a single method with no query string.
+fn buildAuthorization(alloc: Allocator, method: []const u8, p: PutParams) !PutAuth {
     const payload_hash = sha256Hex(p.payload);
 
     const canonical_headers = try std.fmt.allocPrint(
@@ -96,8 +108,8 @@ pub fn buildPutAuthorization(alloc: Allocator, p: PutParams) !PutAuth {
     // CanonicalRequest: method, URI, (empty) query, headers, signed headers, payload hash.
     const canonical_request = try std.fmt.allocPrint(
         alloc,
-        "PUT\n{s}\n\n{s}\n{s}\n{s}",
-        .{ p.path, canonical_headers, signed_headers, payload_hash[0..] },
+        "{s}\n{s}\n\n{s}\n{s}\n{s}",
+        .{ method, p.path, canonical_headers, signed_headers, payload_hash[0..] },
     );
     defer alloc.free(canonical_request);
     const cr_hash = sha256Hex(canonical_request);
@@ -217,4 +229,39 @@ test "buildPutAuthorization is well-formed and deterministic" {
     });
     defer auth2.deinit(alloc);
     try std.testing.expectEqualStrings(auth.authorization, auth2.authorization);
+}
+
+test "buildGetAuthorization signs the empty payload and is well-formed" {
+    const alloc = std.testing.allocator;
+    var auth = try buildGetAuthorization(alloc, .{
+        .access_key = "AKIDEXAMPLE",
+        .secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        .host = "acct.r2.cloudflarestorage.com",
+        .path = "/bucket/mon_abc/baseline/screenshot.png",
+        .payload = "", // GET has no body
+        .amz_date = "20260606T010203Z",
+        .date_ymd = "20260606",
+    });
+    defer auth.deinit(alloc);
+
+    // x-amz-content-sha256 for a GET is the well-known empty-string hash.
+    try std.testing.expectEqualStrings(
+        "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+        auth.content_sha256,
+    );
+    try std.testing.expect(std.mem.startsWith(u8, auth.authorization, "AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20260606/auto/s3/aws4_request"));
+    try std.testing.expect(std.mem.indexOf(u8, auth.authorization, "SignedHeaders=host;x-amz-content-sha256;x-amz-date") != null);
+
+    // A GET and a PUT over the same path must differ (method is in the signature).
+    var put_auth = try buildPutAuthorization(alloc, .{
+        .access_key = "AKIDEXAMPLE",
+        .secret_key = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        .host = "acct.r2.cloudflarestorage.com",
+        .path = "/bucket/mon_abc/baseline/screenshot.png",
+        .payload = "",
+        .amz_date = "20260606T010203Z",
+        .date_ymd = "20260606",
+    });
+    defer put_auth.deinit(alloc);
+    try std.testing.expect(!std.mem.eql(u8, auth.authorization, put_auth.authorization));
 }

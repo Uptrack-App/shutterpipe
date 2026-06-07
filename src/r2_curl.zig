@@ -15,6 +15,8 @@ pub const Error = error{
     CurlInitFailed,
     CurlPerformFailed,
     HttpNonSuccess,
+    /// GET returned 404 — used as the "no baseline yet" signal (seed it).
+    NotFound,
     ResponseTooLarge,
     HeaderTooLong,
     UrlTooLong,
@@ -141,6 +143,85 @@ pub fn put(opts: PutOptions) Error!PutResult {
     };
 }
 
+pub const GetOptions = struct {
+    url: []const u8,
+    headers: []const Header = &.{},
+    /// Caller-owned buffer that captures the response body (e.g. a baseline PNG).
+    /// Must be large enough for the object; `Error.ResponseTooLarge` otherwise.
+    response_buf: []u8,
+    timeout_ms: c_long = 30_000,
+    connect_timeout_ms: c_long = 5_000,
+};
+
+/// GET `opts.url` into `opts.response_buf`. Returns 2xx status + body slice, or
+/// `Error.NotFound` on 404 (the "no baseline" signal), `Error.HttpNonSuccess`
+/// on other non-2xx. Mirrors `put`'s TLS-verify + no-redirect posture.
+pub fn get(opts: GetOptions) Error!PutResult {
+    if (opts.url.len + 1 > max_url_bytes) return Error.UrlTooLong;
+
+    _ = c.curl_global_init(c.CURL_GLOBAL_DEFAULT);
+    defer c.curl_global_cleanup();
+
+    const handle = c.curl_easy_init() orelse return Error.CurlInitFailed;
+    defer c.curl_easy_cleanup(handle);
+
+    var url_buf: [max_url_bytes]u8 = undefined;
+    const url_z = std.fmt.bufPrintZ(&url_buf, "{s}", .{opts.url}) catch
+        return Error.UrlTooLong;
+
+    var write_ctx = WriteCtx{ .buf = opts.response_buf, .written = 0, .overflow = false };
+
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_URL, url_z.ptr);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_HTTPGET, @as(c_long, 1));
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_WRITEFUNCTION, writeCb);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_WRITEDATA, &write_ctx);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_TIMEOUT_MS, opts.timeout_ms);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_CONNECTTIMEOUT_MS, opts.connect_timeout_ms);
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_SSL_VERIFYPEER, @as(c_long, 1));
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_SSL_VERIFYHOST, @as(c_long, 2));
+    _ = c.curl_easy_setopt(handle, c.CURLOPT_FOLLOWLOCATION, @as(c_long, 0));
+
+    var slist: ?*c.curl_slist = null;
+    defer if (slist != null) c.curl_slist_free_all(slist);
+    var header_buf: [max_header_line_bytes]u8 = undefined;
+    for (opts.headers) |h| {
+        const line = std.fmt.bufPrintZ(&header_buf, "{s}: {s}", .{ h.name, h.value }) catch
+            return Error.HeaderTooLong;
+        slist = c.curl_slist_append(slist, line.ptr);
+    }
+    if (slist != null) {
+        _ = c.curl_easy_setopt(handle, c.CURLOPT_HTTPHEADER, slist);
+    }
+
+    const rc = c.curl_easy_perform(handle);
+    if (rc != c.CURLE_OK) {
+        std.log.warn(
+            "curl_easy_perform (GET) failed: rc={d} msg={s} url={s}",
+            .{ rc, c.curl_easy_strerror(rc), opts.url },
+        );
+        return Error.CurlPerformFailed;
+    }
+
+    var status: c_long = 0;
+    _ = c.curl_easy_getinfo(handle, c.CURLINFO_RESPONSE_CODE, &status);
+
+    if (status == 404) return Error.NotFound;
+
+    if (write_ctx.overflow) {
+        std.log.warn("R2 GET response exceeded buffer ({d} bytes)", .{opts.response_buf.len});
+        return Error.ResponseTooLarge;
+    }
+    if (status < 200 or status >= 300) {
+        std.log.warn("R2 GET non-2xx: status={d} url={s}", .{ status, opts.url });
+        return Error.HttpNonSuccess;
+    }
+
+    return .{
+        .status = status,
+        .response = opts.response_buf[0..write_ctx.written],
+    };
+}
+
 fn readCb(ptr: [*c]u8, size: usize, nmemb: usize, userdata: ?*anyopaque) callconv(.c) usize {
     const ctx: *ReadCtx = @ptrCast(@alignCast(userdata.?));
     const want = size * nmemb;
@@ -188,6 +269,19 @@ test "url too long is rejected" {
     const result = put(.{
         .url = &huge,
         .body = "",
+        .response_buf = &resp,
+    });
+    try std.testing.expectError(Error.UrlTooLong, result);
+}
+
+test "get: url too long is rejected" {
+    // Also forces full analysis of get()'s body (Zig lazy-analyzes uncalled
+    // pub fns; this test exercises the guard before any network call).
+    var huge: [max_url_bytes + 10]u8 = undefined;
+    @memset(&huge, 'a');
+    var resp: [16]u8 = undefined;
+    const result = get(.{
+        .url = &huge,
         .response_buf = &resp,
     });
     try std.testing.expectError(Error.UrlTooLong, result);
