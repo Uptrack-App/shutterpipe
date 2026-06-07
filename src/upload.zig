@@ -51,6 +51,9 @@ const Request = struct {
     /// R2 object at `{r2_prefix}screenshot.png` (in addition to being in the
     /// tarball) so the run-list UI can show a thumbnail via one signed GET.
     final_screenshot: ?[]const u8 = null,
+    /// Visual-regression overlay path (`screenshot.diff.png`). When set, stored
+    /// standalone at `{r2_prefix}screenshot.diff.png` for the diff viewer.
+    final_diff: ?[]const u8 = null,
 };
 
 // run() uses the process arena (freed at exit), so intermediate allocations
@@ -93,11 +96,13 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
     const tarball_key = try std.fmt.allocPrint(alloc, "{s}artifacts.tar.gz", .{req.r2_prefix});
     const summary_key = try std.fmt.allocPrint(alloc, "{s}summary.json", .{req.r2_prefix});
     const screenshot_key = try std.fmt.allocPrint(alloc, "{s}screenshot.png", .{req.r2_prefix});
+    const diff_key = try std.fmt.allocPrint(alloc, "{s}screenshot.diff.png", .{req.r2_prefix});
 
     const creds = r2.readCreds(env);
     var uploaded = false;
     var reason: ?[]const u8 = null;
     var screenshot_ok = false;
+    var diff_ok = false;
     if (creds) |c| {
         const now_ts = std.Io.Clock.real.now(io);
         const epoch_secs: u64 = @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
@@ -122,6 +127,16 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
                     } else |_| {}
                 }
             }
+            // Best-effort standalone diff overlay (visual-regression viewer).
+            if (req.final_diff) |dp| {
+                if (dp.len > 0) {
+                    if (dir.readFileAlloc(io, dp, alloc, .limited(max_artifact_bytes))) |png| {
+                        if (r2.putObject(io, alloc, c, req.r2_bucket, diff_key, png, stamp)) |_| {
+                            diff_ok = true;
+                        } else |_| {}
+                    } else |_| {}
+                }
+            }
         }
         uploaded = reason == null;
     } else {
@@ -130,19 +145,20 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
 
     const t1 = std.Io.Clock.awake.now(io);
     const duration_ms = t0.durationTo(t1).toMilliseconds();
-    // Empty string = no standalone screenshot stored (caller treats as absent).
+    // Empty string = the standalone object wasn't stored (caller treats as absent).
     const shot_key: []const u8 = if (screenshot_ok) screenshot_key else "";
+    const dkey: []const u8 = if (diff_ok) diff_key else "";
 
     if (reason) |r| {
         try stdio.printOut(io, alloc,
-            \\{{"uploaded":{},"reason":"{s}","tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","bytes":{d},"duration_ms":{d}}}
+            \\{{"uploaded":{},"reason":"{s}","tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","diff_key":"{s}","bytes":{d},"duration_ms":{d}}}
             \\
-        , .{ uploaded, r, tarball_key, summary_key, shot_key, archive.len, duration_ms });
+        , .{ uploaded, r, tarball_key, summary_key, shot_key, dkey, archive.len, duration_ms });
     } else {
         try stdio.printOut(io, alloc,
-            \\{{"uploaded":{},"tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","bytes":{d},"duration_ms":{d}}}
+            \\{{"uploaded":{},"tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","diff_key":"{s}","bytes":{d},"duration_ms":{d}}}
             \\
-        , .{ uploaded, tarball_key, summary_key, shot_key, archive.len, duration_ms });
+        , .{ uploaded, tarball_key, summary_key, shot_key, dkey, archive.len, duration_ms });
     }
     if (!uploaded) std.process.exit(1);
 }
