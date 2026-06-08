@@ -27,14 +27,32 @@
         zig = zig-overlay.packages.${system}."0.16.0";
         zig-env = zig2nix.outputs.zig-env.${system} { inherit zig; };
       in {
-        packages.default = zig-env.package {
+        # Explicit derivation (zig2nix's wrapper wasn't running `zig build` and
+        # dropped libcurl). No build.zig.zon deps (.dependencies = .{}), so the
+        # build is fully offline/pure — just zig + libcurl via pkg-config.
+        packages.default = pkgs.stdenv.mkDerivation {
+          pname = "shutterpipe";
+          version = "0.1.0";
           src = pkgs.lib.cleanSource ./.;
-          # zigBuildZonLock = ./build.zig.zon2json-lock;  # uncomment after `nix run .#zon2json`
-          nativeBuildInputs = with pkgs; [ pkg-config ];
-          buildInputs = with pkgs; [
-            # libwebp        # for PNG -> WebP compression in upload
-            # zstd           # for HAR/DOM compression
-          ];
+          # autoPatchelfHook fixes the zig-built ELF for NixOS (patches the
+          # interpreter from /lib64/ld-linux to the nix glibc + rpaths curl).
+          nativeBuildInputs = [ zig pkgs.pkg-config pkgs.autoPatchelfHook ];
+          buildInputs = [ pkgs.curl pkgs.stdenv.cc.cc.lib ];
+          dontConfigure = true;
+          buildPhase = ''
+            runHook preBuild
+            export ZIG_GLOBAL_CACHE_DIR=$TMPDIR/zig-global
+            export ZIG_LOCAL_CACHE_DIR=$TMPDIR/zig-local
+            zig build -Doptimize=ReleaseFast \
+              --cache-dir "$ZIG_LOCAL_CACHE_DIR" --global-cache-dir "$ZIG_GLOBAL_CACHE_DIR"
+            runHook postBuild
+          '';
+          installPhase = ''
+            runHook preInstall
+            mkdir -p $out/bin
+            cp zig-out/bin/shutterpipe $out/bin/
+            runHook postInstall
+          '';
           meta = with pkgs.lib; {
             description = "Uptrack probe-node sidecar — visual diff + R2 artifact pipeline";
             homepage = "https://github.com/Uptrack-App/shutterpipe";
