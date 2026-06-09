@@ -54,6 +54,13 @@ const Request = struct {
     /// Visual-regression overlay path (`screenshot.diff.png`). When set, stored
     /// standalone at `{r2_prefix}screenshot.diff.png` for the diff viewer.
     final_diff: ?[]const u8 = null,
+    /// Playwright trace path (`trace.zip`). When set, stored standalone at
+    /// `{r2_prefix}trace.zip` so the FE can offer a direct trace download
+    /// (opens in the Playwright trace viewer).
+    final_trace: ?[]const u8 = null,
+    /// Failure video path (`video.webm`). Present only on a failed run; stored
+    /// standalone at `{r2_prefix}video.webm`.
+    final_video: ?[]const u8 = null,
 };
 
 // run() uses the process arena (freed at exit), so intermediate allocations
@@ -97,12 +104,16 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
     const summary_key = try std.fmt.allocPrint(alloc, "{s}summary.json", .{req.r2_prefix});
     const screenshot_key = try std.fmt.allocPrint(alloc, "{s}screenshot.png", .{req.r2_prefix});
     const diff_key = try std.fmt.allocPrint(alloc, "{s}screenshot.diff.png", .{req.r2_prefix});
+    const trace_key = try std.fmt.allocPrint(alloc, "{s}trace.zip", .{req.r2_prefix});
+    const video_key = try std.fmt.allocPrint(alloc, "{s}video.webm", .{req.r2_prefix});
 
     const creds = r2.readCreds(env);
     var uploaded = false;
     var reason: ?[]const u8 = null;
     var screenshot_ok = false;
     var diff_ok = false;
+    var trace_ok = false;
+    var video_ok = false;
     if (creds) |c| {
         const now_ts = std.Io.Clock.real.now(io);
         const epoch_secs: u64 = @intCast(@divFloor(now_ts.nanoseconds, std.time.ns_per_s));
@@ -137,6 +148,12 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
                     } else |_| {}
                 }
             }
+            // Best-effort standalone trace.zip (every run when capture_trace) and
+            // video.webm (failure runs only). A failure here does NOT fail the
+            // upload — the verdict + tarball still record; the caller maps an
+            // empty key to NULL.
+            trace_ok = putStandalone(io, alloc, c, dir, req.r2_bucket, trace_key, req.final_trace, stamp);
+            video_ok = putStandalone(io, alloc, c, dir, req.r2_bucket, video_key, req.final_video, stamp);
         }
         uploaded = reason == null;
     } else {
@@ -148,19 +165,42 @@ pub fn run(io: std.Io, alloc: Allocator, env: *std.process.Environ.Map) !void {
     // Empty string = the standalone object wasn't stored (caller treats as absent).
     const shot_key: []const u8 = if (screenshot_ok) screenshot_key else "";
     const dkey: []const u8 = if (diff_ok) diff_key else "";
+    const tkey: []const u8 = if (trace_ok) trace_key else "";
+    const vkey: []const u8 = if (video_ok) video_key else "";
 
     if (reason) |r| {
         try stdio.printOut(io, alloc,
-            \\{{"uploaded":{},"reason":"{s}","tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","diff_key":"{s}","bytes":{d},"duration_ms":{d}}}
+            \\{{"uploaded":{},"reason":"{s}","tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","diff_key":"{s}","trace_key":"{s}","video_key":"{s}","bytes":{d},"duration_ms":{d}}}
             \\
-        , .{ uploaded, r, tarball_key, summary_key, shot_key, dkey, archive.len, duration_ms });
+        , .{ uploaded, r, tarball_key, summary_key, shot_key, dkey, tkey, vkey, archive.len, duration_ms });
     } else {
         try stdio.printOut(io, alloc,
-            \\{{"uploaded":{},"tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","diff_key":"{s}","bytes":{d},"duration_ms":{d}}}
+            \\{{"uploaded":{},"tarball_key":"{s}","summary_key":"{s}","screenshot_key":"{s}","diff_key":"{s}","trace_key":"{s}","video_key":"{s}","bytes":{d},"duration_ms":{d}}}
             \\
-        , .{ uploaded, tarball_key, summary_key, shot_key, dkey, archive.len, duration_ms });
+        , .{ uploaded, tarball_key, summary_key, shot_key, dkey, tkey, vkey, archive.len, duration_ms });
     }
     if (!uploaded) std.process.exit(1);
+}
+
+/// Best-effort standalone PUT of one artifact file. Reads `path` (when set &
+/// non-empty), PUTs it at `key`, returns whether it was stored. Read/PUT
+/// failures are swallowed — standalone objects are supplementary to the tarball,
+/// so they never fail the upload.
+fn putStandalone(
+    io: std.Io,
+    alloc: Allocator,
+    c: r2.Creds,
+    dir: std.Io.Dir,
+    bucket: []const u8,
+    key: []const u8,
+    path: ?[]const u8,
+    stamp: [16]u8,
+) bool {
+    const p = path orelse return false;
+    if (p.len == 0) return false;
+    const data = dir.readFileAlloc(io, p, alloc, .limited(max_artifact_bytes)) catch return false;
+    r2.putObject(io, alloc, c, bucket, key, data, stamp) catch return false;
+    return true;
 }
 
 fn addArtifact(
@@ -228,4 +268,23 @@ test "buildSummary emits valid JSON with and without expires_at" {
     const s2 = try buildSummary(alloc, req2, 0, 0);
     defer alloc.free(s2);
     try std.testing.expect(std.mem.indexOf(u8, s2, "\"expires_at\":null") != null);
+}
+
+test "Request parses optional standalone trace + video paths" {
+    const alloc = std.testing.allocator;
+    const json =
+        \\{"monitor_id":"m","check_run_id":"r","r2_bucket":"b","r2_prefix":"m/r/",
+        \\ "final_trace":"/t/trace.zip","final_video":"/t/video.webm"}
+    ;
+    const parsed = try std.json.parseFromSlice(Request, alloc, json, .{ .ignore_unknown_fields = true });
+    defer parsed.deinit();
+    try std.testing.expectEqualStrings("/t/trace.zip", parsed.value.final_trace.?);
+    try std.testing.expectEqualStrings("/t/video.webm", parsed.value.final_video.?);
+    // Absent in a minimal request → null (failure-only video on a passing run).
+    const min = try std.json.parseFromSlice(Request, alloc,
+        \\{"monitor_id":"m","check_run_id":"r","r2_bucket":"b","r2_prefix":"m/r/"}
+    , .{ .ignore_unknown_fields = true });
+    defer min.deinit();
+    try std.testing.expect(min.value.final_trace == null);
+    try std.testing.expect(min.value.final_video == null);
 }
